@@ -1,0 +1,656 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>V&C Men's Store Sales Tracker</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Font: Inter (for clean, professional look) -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+    <!-- jsPDF CDN for generating the PDF bill -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, setDoc, onSnapshot, collection, query, updateDoc, increment } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global Firebase variables
+
+        // VCMENSSTORE Firebase Configuration (directly integrated)
+        window.firebaseConfig = {
+            apiKey: "AIzaSyALS-YoKkUcTfLoTUSuLQISMSOkDnAtVrU",
+            authDomain: "vcmensstore.firebaseapp.com",
+            projectId: "vcmensstore",
+            storageBucket: "vcmensstore.firebasestorage.app",
+            messagingSenderId: "228657438279",
+            appId: "1:228657438279:web:532403c0cc16e6fda15b62",
+            measurementId: "G-NB8Z5T72SR"
+        };
+        
+        // These variables are typically provided by the execution environment.
+        window.appId = typeof __app_id !== 'undefined' ? __app_id : 'vcmensstore'; // Using project ID as local fallback
+        window.initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        window.db = null;
+        window.auth = null;
+        window.userId = null;
+        window.adminUserId = null; // To store the ID of the first user (the Admin)
+
+        // Set Firebase logging level to Debug
+        setLogLevel('Debug');
+
+        // Product data structure
+        window.products = [
+            { id: 'S1', name: 'Shirt', category: 'Clothing', icon: '👕' },
+            { id: 'P1', name: 'Pant', category: 'Clothing', icon: '👖' },
+            { id: 'T1', name: 'T-shirt', category: 'Clothing', icon: '👚' },
+            { id: 'TR1', name: 'Track Suit', category: 'Clothing', icon: '🏃' },
+            { id: 'SH1', name: 'Shorts', category: 'Clothing', icon: '🩳' },
+            { id: 'U1', name: 'Underwears', category: 'Clothing', icon: '🩲' },
+            { id: 'B1', name: 'Banyan', category: 'Clothing', icon: '🎽' },
+            { id: 'A1', name: 'Belts', category: 'Accessory', icon: '🔗' },
+            { id: 'A2', name: 'Caps', category: 'Accessory', icon: '🧢' },
+            { id: 'A3', name: 'Wallets', category: 'Accessory', icon: '👛' },
+            { id: 'A4', name: 'Chains', category: 'Accessory', icon: '⛓️' },
+            { id: 'A5', name: 'Shoes', category: 'Accessory', icon: '👟' },
+            { id: 'A6', name: 'Slippers', category: 'Accessory', icon: '🥿' },
+        ];
+
+        // State variables
+        window.cart = [];
+        window.currentBudget = 0;
+        window.isAuthReady = false;
+
+        // Firestore paths
+        window.BUDGET_PATH = `/artifacts/${window.appId}/public/data/store_data`;
+        window.BUDGET_DOC_ID = 'budget_limit';
+
+        const initFirebase = async () => {
+            if (!window.firebaseConfig.apiKey) {
+                console.error("Firebase configuration is missing. Cannot initialize Firestore.");
+                document.getElementById('budget-display').textContent = 'Error: Firebase not configured.';
+                return;
+            }
+
+            try {
+                const app = initializeApp(window.firebaseConfig);
+                window.db = getFirestore(app);
+                window.auth = getAuth(app);
+
+                onAuthStateChanged(window.auth, async (user) => {
+                    if (user) {
+                        window.userId = user.uid;
+                        // The first user to load the app becomes the admin in this simplified setup
+                        if (!window.adminUserId) {
+                             const adminDocRef = doc(window.db, window.BUDGET_PATH, 'admin_id');
+                             const adminDocSnap = await getDoc(adminDocRef);
+
+                             if (adminDocSnap.exists()) {
+                                 window.adminUserId = adminDocSnap.data().id;
+                             } else {
+                                 // Set current user as admin if not already set
+                                 await setDoc(adminDocRef, { id: window.userId });
+                                 window.adminUserId = window.userId;
+                             }
+                        }
+                    } else {
+                        // Use a fallback random ID for unauthenticated access (should not happen with the token)
+                        window.userId = crypto.randomUUID();
+                    }
+                    window.isAuthReady = true;
+                    console.log("Auth State Changed. User ID:", window.userId, "Admin ID:", window.adminUserId);
+                    
+                    // Call renderUI now that auth is ready
+                    renderUI();
+                    setupBudgetListener();
+                });
+
+                // Sign in using custom token or anonymously
+                if (window.initialAuthToken) {
+                    await signInWithCustomToken(window.auth, window.initialAuthToken);
+                    console.log("Signed in with custom token.");
+                } else {
+                    await signInAnonymously(window.auth);
+                    console.warn("Signed in anonymously as no initial auth token was provided.");
+                }
+
+            } catch (error) {
+                console.error("Error initializing Firebase or signing in:", error);
+            }
+        };
+
+        const setupBudgetListener = () => {
+            if (!window.db || !window.isAuthReady) return;
+
+            const budgetDocRef = doc(window.db, window.BUDGET_PATH, window.BUDGET_DOC_ID);
+
+            onSnapshot(budgetDocRef, (docSnap) => {
+                if (docSnap.exists()) {
+                    window.currentBudget = docSnap.data().limit || 0;
+                } else {
+                    // Initialize budget if document doesn't exist
+                    window.currentBudget = 0;
+                    setDoc(budgetDocRef, { limit: 0, lastUpdate: new Date().toISOString() }, { merge: true });
+                }
+                updateBudgetDisplay();
+                console.log("Current Budget updated to:", window.currentBudget);
+            }, (error) => {
+                console.error("Error listening to budget updates:", error);
+            });
+        };
+
+        const updateBudgetDisplay = () => {
+            const display = document.getElementById('budget-display');
+            display.textContent = `Remaining Sales Budget: ₹ ${window.currentBudget.toLocaleString('en-IN')}`;
+            
+            const adminButton = document.getElementById('admin-btn');
+            const adminStatus = document.getElementById('admin-status');
+            
+            // Note: The logic for determining the admin is in initFirebase
+            if (window.userId === window.adminUserId) {
+                adminButton.classList.remove('hidden');
+                adminStatus.textContent = 'Admin Mode Active';
+                adminStatus.classList.remove('text-red-500');
+                adminStatus.classList.add('text-green-500');
+            } else {
+                adminButton.classList.add('hidden');
+                adminStatus.textContent = 'Agent Mode';
+                adminStatus.classList.remove('text-green-500');
+                adminStatus.classList.add('text-red-500');
+            }
+
+            if (window.currentBudget < 0) {
+                 display.classList.add('text-red-600');
+                 display.classList.remove('text-blue-600');
+            } else {
+                display.classList.remove('text-red-600');
+                display.classList.add('text-blue-600');
+            }
+        };
+
+        window.addToCart = (productId) => {
+            const product = window.products.find(p => p.id === productId);
+            if (product) {
+                const existingItemIndex = window.cart.findIndex(item => item.id === productId);
+                if (existingItemIndex > -1) {
+                    window.cart[existingItemIndex].quantity++;
+                } else {
+                    window.cart.push({ ...product, quantity: 1, price: 0 }); // Price is set at checkout
+                }
+                renderCart();
+            }
+        };
+
+        window.updateCartItem = (index, field, value) => {
+            if (field === 'quantity') {
+                const q = parseInt(value);
+                if (q > 0) {
+                    window.cart[index].quantity = q;
+                } else {
+                    window.cart.splice(index, 1);
+                }
+            } else if (field === 'price') {
+                window.cart[index].price = parseFloat(value) || 0;
+            }
+            renderCart();
+        };
+
+        window.renderCart = () => {
+            const cartItemsContainer = document.getElementById('cart-items');
+            const cartTotalDisplay = document.getElementById('cart-total');
+            cartItemsContainer.innerHTML = '';
+            let total = 0;
+
+            if (window.cart.length === 0) {
+                cartItemsContainer.innerHTML = '<p class="text-gray-500 p-4">Cart is empty. Select items to begin.</p>';
+            }
+
+            window.cart.forEach((item, index) => {
+                const itemTotal = item.quantity * item.price;
+                total += itemTotal;
+
+                const row = document.createElement('div');
+                row.className = 'flex items-center justify-between p-2 border-b';
+                row.innerHTML = `
+                    <div class="flex-1">
+                        <p class="font-semibold">${item.icon} ${item.name}</p>
+                    </div>
+                    <div class="w-1/4 px-2">
+                        <input type="number" min="1" value="${item.quantity}" onchange="window.updateCartItem(${index}, 'quantity', this.value)" 
+                            class="w-full text-center p-1 border rounded focus:ring-blue-500 focus:border-blue-500">
+                    </div>
+                    <div class="w-1/4 px-2">
+                        <input type="number" min="0" step="0.01" value="${item.price.toFixed(2)}" onchange="window.updateCartItem(${index}, 'price', this.value)" 
+                            class="w-full text-center p-1 border rounded focus:ring-blue-500 focus:border-blue-500">
+                    </div>
+                    <div class="w-1/4 text-right font-medium">
+                        ₹ ${itemTotal.toFixed(2)}
+                    </div>
+                    <button onclick="window.updateCartItem(${index}, 'quantity', 0)" class="text-red-500 hover:text-red-700 ml-2">
+                        &times;
+                    </button>
+                `;
+                cartItemsContainer.appendChild(row);
+            });
+
+            cartTotalDisplay.textContent = `₹ ${total.toFixed(2)}`;
+            document.getElementById('checkout-btn').disabled = window.cart.length === 0;
+        };
+
+        window.openAdminModal = () => {
+            if (window.userId !== window.adminUserId) return;
+            document.getElementById('admin-modal').classList.remove('hidden');
+            document.getElementById('admin-budget-input').value = window.currentBudget.toFixed(2);
+        };
+
+        window.closeAdminModal = () => {
+            document.getElementById('admin-modal').classList.add('hidden');
+        };
+        
+        window.openCheckoutModal = () => {
+             if (window.cart.length === 0) return;
+             // Populate Agent name input if available (using random ID as fallback)
+             document.getElementById('agent-name-input').value = `Agent-${window.userId.substring(0, 8)}`;
+
+             const checkoutItemsContainer = document.getElementById('checkout-items-summary');
+             checkoutItemsContainer.innerHTML = '';
+             let total = 0;
+
+             window.cart.forEach(item => {
+                 const itemTotal = item.quantity * item.price;
+                 total += itemTotal;
+                 checkoutItemsContainer.innerHTML += `
+                     <div class="flex justify-between py-1 border-b border-gray-100">
+                         <span>${item.icon} ${item.name} x ${item.quantity} @ ₹${item.price.toFixed(2)}</span>
+                         <span class="font-semibold">₹${itemTotal.toFixed(2)}</span>
+                     </div>
+                 `;
+             });
+             document.getElementById('checkout-final-total').textContent = `₹ ${total.toFixed(2)}`;
+             document.getElementById('checkout-modal').classList.remove('hidden');
+        };
+
+        window.closeCheckoutModal = () => {
+            document.getElementById('checkout-modal').classList.add('hidden');
+            document.getElementById('checkout-error').classList.add('hidden');
+        };
+
+        window.updateBudget = async () => {
+            const newBudgetInput = document.getElementById('admin-budget-input');
+            const newBudgetValue = parseFloat(newBudgetInput.value);
+
+            if (isNaN(newBudgetValue) || newBudgetValue < 0) {
+                alertModal("Error", "Please enter a valid non-negative budget amount.");
+                return;
+            }
+
+            const budgetDocRef = doc(window.db, window.BUDGET_PATH, window.BUDGET_DOC_ID);
+            
+            try {
+                await setDoc(budgetDocRef, { 
+                    limit: newBudgetValue, 
+                    lastUpdate: new Date().toISOString(),
+                    adminId: window.userId
+                }, { merge: true });
+                
+                alertModal("Success", `Sales budget successfully set to ₹ ${newBudgetValue.toLocaleString('en-IN')}.`);
+                window.closeAdminModal();
+            } catch (error) {
+                console.error("Error updating budget:", error);
+                alertModal("Error", "Failed to update budget in Firestore. See console for details.");
+            }
+        };
+
+        window.processOrder = async () => {
+            const agentName = document.getElementById('agent-name-input').value.trim();
+            const customerPhone = document.getElementById('customer-phone-input').value.trim();
+            const errorDiv = document.getElementById('checkout-error');
+            
+            let orderTotal = window.cart.reduce((sum, item) => sum + (item.quantity * item.price), 0);
+            
+            if (!agentName || !customerPhone || orderTotal <= 0) {
+                errorDiv.textContent = "Please ensure Agent Name, Customer Phone, and a positive Order Total are entered.";
+                errorDiv.classList.remove('hidden');
+                return;
+            }
+
+            if (orderTotal > window.currentBudget) {
+                errorDiv.textContent = `Order total (₹${orderTotal.toFixed(2)}) exceeds remaining budget (₹${window.currentBudget.toFixed(2)}). Order cancelled.`;
+                errorDiv.classList.remove('hidden');
+                return;
+            }
+
+            errorDiv.classList.add('hidden');
+            
+            // 1. Update Budget in Firestore (Decrease)
+            const budgetDocRef = doc(window.db, window.BUDGET_PATH, window.BUDGET_DOC_ID);
+            try {
+                await updateDoc(budgetDocRef, {
+                    limit: increment(-orderTotal),
+                    lastSale: new Date().toISOString()
+                });
+                console.log(`Budget decreased by ${orderTotal}.`);
+            } catch (error) {
+                console.error("Failed to decrement budget:", error);
+                alertModal("Error", "Failed to update sales budget. Order not finalized.");
+                return;
+            }
+
+            // 2. Generate PDF
+            const orderDetails = {
+                orderId: `ORD-${Date.now().toString().slice(-6)}`,
+                date: new Date().toLocaleString(),
+                agent: agentName,
+                customerPhone: customerPhone,
+                items: window.cart,
+                total: orderTotal
+            };
+            
+            const pdfUrl = window.generateOrderPDF(orderDetails);
+
+            // 3. Generate WhatsApp Link (This is a simplified, client-side link)
+            const whatsappMessage = window.generateWhatsAppMessage(orderDetails, pdfUrl);
+
+            window.closeCheckoutModal();
+            window.cart = [];
+            window.renderCart();
+            
+            alertModal(
+                "Order Complete!", 
+                `Order #${orderDetails.orderId} processed successfully. Budget decreased by ₹${orderTotal.toFixed(2)}.`,
+                [
+                    { text: "Open WhatsApp to Send Bill", action: () => { window.open(whatsappMessage, '_blank'); } }
+                ]
+            );
+
+        };
+
+        window.generateOrderPDF = (orderDetails) => {
+            const { jsPDF } = window.jspdf;
+            const doc = new jsPDF();
+            let y = 10;
+            const margin = 10;
+            const lineHeight = 7;
+            const tableStartY = 50;
+            
+            // Header
+            doc.setFontSize(22);
+            doc.text("NexGen Clothing - Order Bill", 105, y, { align: 'center' });
+            y += lineHeight * 2;
+            
+            // Order Info
+            doc.setFontSize(10);
+            doc.text(`Order ID: ${orderDetails.orderId}`, margin, y);
+            doc.text(`Date: ${orderDetails.date}`, 200 - margin, y, { align: 'right' });
+            y += lineHeight;
+            doc.text(`Agent: ${orderDetails.agent}`, margin, y);
+            doc.text(`Customer Phone: ${orderDetails.customerPhone}`, 200 - margin, y, { align: 'right' });
+            y = tableStartY;
+
+            // Table Header
+            doc.setFontSize(12);
+            doc.setFillColor(200, 200, 200);
+            doc.rect(margin, y - 5, 190, 8, 'F');
+            doc.text("Item", margin + 1, y);
+            doc.text("Qty", 90, y);
+            doc.text("Price/Unit (₹)", 125, y);
+            doc.text("Total (₹)", 200 - margin - 1, y, { align: 'right' });
+            y += lineHeight;
+
+            // Table Rows
+            doc.setFontSize(10);
+            orderDetails.items.forEach(item => {
+                const itemTotal = item.quantity * item.price;
+                doc.text(item.name, margin + 1, y);
+                doc.text(item.quantity.toString(), 90, y);
+                doc.text(item.price.toFixed(2), 125, y);
+                doc.text(itemTotal.toFixed(2), 200 - margin - 1, y, { align: 'right' });
+                y += lineHeight;
+            });
+
+            // Footer Total
+            y += 5;
+            doc.line(margin, y, 200 - margin, y); // Line separator
+            y += lineHeight;
+            doc.setFontSize(14);
+            doc.text("GRAND TOTAL:", 140, y);
+            doc.text(`₹ ${orderDetails.total.toFixed(2)}`, 200 - margin - 1, y, { align: 'right' });
+            
+            // The method returns the Data URI of the generated PDF
+            return doc.output('datauristring'); 
+        };
+
+        window.generateWhatsAppMessage = (orderDetails, pdfDataUri) => {
+            const encodedText = encodeURIComponent(
+                `🛍️ *V&C Men's Store Order Bill*\n` +
+                `----------------------------------\n` +
+                `Order ID: ${orderDetails.orderId}\n` +
+                `Date: ${orderDetails.date}\n` +
+                `Agent: ${orderDetails.agent}\n` +
+                `----------------------------------\n` +
+                orderDetails.items.map(item => `${item.name} x ${item.quantity} @ ₹${item.price.toFixed(2)} = ₹${(item.quantity * item.price).toFixed(2)}`).join('\n') +
+                `\n----------------------------------\n` +
+                `*TOTAL: ₹${orderDetails.total.toFixed(2)}*\n\n` +
+                `Thank you for your business!`
+                // Note: We cannot send the PDF via this link, only the text.
+            );
+            
+            // Fallback for PDF link (not truly functional, but shows the concept)
+            // For a true implementation, the PDF must be uploaded to a public URL.
+            // Since we can't upload, the message is text-only.
+            
+            return `https://wa.me/${orderDetails.customerPhone}?text=${encodedText}`;
+        };
+
+        // Custom alert/modal system (since 'alert' is forbidden)
+        window.alertModal = (title, message, buttons = []) => {
+            const modal = document.getElementById('custom-alert-modal');
+            document.getElementById('alert-title').textContent = title;
+            document.getElementById('alert-message').textContent = message;
+            
+            const buttonsContainer = document.getElementById('alert-buttons');
+            buttonsContainer.innerHTML = '';
+            
+            const closeButton = document.createElement('button');
+            closeButton.textContent = 'Close';
+            closeButton.className = 'px-4 py-2 bg-gray-200 text-gray-800 rounded-lg hover:bg-gray-300 transition';
+            closeButton.onclick = window.closeAlertModal;
+            buttonsContainer.appendChild(closeButton);
+
+            buttons.forEach(btn => {
+                const newBtn = document.createElement('button');
+                newBtn.textContent = btn.text;
+                newBtn.className = 'px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition ml-2';
+                newBtn.onclick = () => {
+                    btn.action();
+                    window.closeAlertModal();
+                };
+                buttonsContainer.appendChild(newBtn);
+            });
+
+            modal.classList.remove('hidden');
+        };
+
+        window.closeAlertModal = () => {
+            document.getElementById('custom-alert-modal').classList.add('hidden');
+        };
+
+
+        window.renderUI = () => {
+            // This function is now only called once Firebase Auth is ready.
+            // It safely injects the products and updates other UI elements.
+            
+            const productGrid = document.getElementById('product-grid');
+            productGrid.innerHTML = ''; // Clear the initial loading message
+
+            // Render Products
+            window.products.forEach(product => {
+                const card = document.createElement('div');
+                card.className = 'bg-white p-4 rounded-xl shadow-lg hover:shadow-xl transition duration-300 flex flex-col justify-between items-center';
+                card.innerHTML = `
+                    <p class="text-4xl mb-2">${product.icon}</p>
+                    <h3 class="font-semibold text-lg text-gray-800 text-center">${product.name}</h3>
+                    <p class="text-sm text-gray-500 mb-4">${product.category}</p>
+                    <button onclick="window.addToCart('${product.id}')" class="w-full bg-blue-500 text-white py-2 rounded-lg hover:bg-blue-600 transition shadow-md hover:shadow-lg">
+                        + Add to Cart
+                    </button>
+                `;
+                productGrid.appendChild(card);
+            });
+            
+            window.renderCart();
+            window.updateBudgetDisplay();
+        };
+
+        window.onload = initFirebase;
+    </script>
+    <style>
+        /* Reverted to standard sans-serif (Inter) for the body and header */
+        body { font-family: 'Inter', sans-serif; }
+        /* Removed .stylish-title class */
+        
+        /* Custom scrollbar for cart */
+        #cart-items { max-height: 40vh; overflow-y: auto; }
+        .modal-bg { background-color: rgba(0, 0, 0, 0.7); }
+    </style>
+</head>
+<body class="bg-gray-50 min-h-screen">
+
+    <!-- Main Content Container -->
+    <div id="app-container" class="container mx-auto p-4 md:p-8">
+        
+        <!-- Header & Budget Tracker (Now using clean Inter font) -->
+        <header class="bg-white rounded-xl shadow-2xl p-6 mb-8 sticky top-4 z-10">
+            <div class="flex flex-col md:flex-row justify-between items-center">
+                <h1 class="text-5xl md:text-6xl font-extrabold mb-4 md:mb-0">
+                    <span class="bg-clip-text text-transparent bg-gradient-to-r from-blue-700 to-cyan-500 hover:from-cyan-500 hover:to-blue-700 transition duration-500">
+                        V&C Men's Store
+                    </span>
+                </h1>
+                <div class="flex flex-col items-center md:items-end">
+                    <p id="admin-status" class="text-sm font-medium text-red-500 mb-1"></p>
+                    <p id="budget-display" class="text-xl font-extrabold text-blue-600 transition duration-300"></p>
+                    <button id="admin-btn" onclick="window.openAdminModal()" class="hidden mt-2 px-4 py-1 bg-yellow-500 text-white rounded-full text-sm font-semibold hover:bg-yellow-600 transition">
+                        Admin: Set Budget
+                    </button>
+                </div>
+            </div>
+        </header>
+
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
+            
+            <!-- Product Grid (2/3 width on large screens) -->
+            <main class="lg:col-span-2">
+                <h2 class="text-2xl font-semibold text-gray-800 mb-4">Select Items</h2>
+                <div id="product-grid" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+                    <!-- Added initial loading message here, which JS will clear when products are loaded -->
+                    <p id="initial-loading" class="col-span-full text-center p-8 text-xl text-blue-500">Initializing Firebase and Loading Products...</p>
+                </div>
+            </main>
+
+            <!-- Cart Summary (1/3 width on large screens) -->
+            <aside class="lg:col-span-1 bg-white rounded-xl shadow-lg p-5 h-fit sticky top-28">
+                <h2 class="text-2xl font-semibold text-gray-800 mb-4">Current Order</h2>
+                
+                <div class="text-sm font-medium text-gray-600 flex justify-between border-b pb-2 mb-2">
+                    <span class="flex-1">Product</span>
+                    <span class="w-1/4 px-2 text-center">Qty</span>
+                    <span class="w-1/4 px-2 text-center">Price (₹)</span>
+                    <span class="w-1/4 text-right">Total (₹)</span>
+                    <span class="ml-2">&nbsp;</span>
+                </div>
+
+                <div id="cart-items" class="divide-y divide-gray-100">
+                    <!-- Cart items will be rendered here by JS -->
+                </div>
+
+                <div class="flex justify-between items-center mt-4 pt-4 border-t-2 border-dashed">
+                    <span class="text-xl font-bold">Grand Total:</span>
+                    <span id="cart-total" class="text-xl font-bold text-green-600">₹ 0.00</span>
+                </div>
+
+                <button id="checkout-btn" onclick="window.openCheckoutModal()" disabled class="w-full mt-6 py-3 bg-green-500 text-white text-lg font-bold rounded-xl hover:bg-green-600 transition shadow-lg disabled:opacity-50">
+                    Proceed to Checkout
+                </button>
+            </aside>
+        </div>
+    </div>
+    
+    <!-- Admin Modal -->
+    <div id="admin-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center modal-bg">
+        <div class="bg-white p-8 rounded-xl shadow-2xl w-full max-w-md transform transition-all duration-300">
+            <h3 class="text-2xl font-bold mb-4 text-gray-800">Admin Panel: Set Sales Budget</h3>
+            <p class="mb-4 text-gray-600">This budget limits the *total sales value* you can process. Each order total will decrease this amount.</p>
+            
+            <label for="admin-budget-input" class="block text-sm font-medium text-gray-700 mb-2">New Total Sales Budget (₹)</label>
+            <input type="number" id="admin-budget-input" min="0" step="1000" class="w-full p-3 border-2 border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 text-lg mb-6">
+            
+            <div class="flex justify-end space-x-3">
+                <button onclick="window.closeAdminModal()" class="px-4 py-2 bg-gray-300 text-gray-800 rounded-lg hover:bg-gray-400 transition">
+                    Cancel
+                </button>
+                <button onclick="window.updateBudget()" class="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition">
+                    Update Budget
+                </button>
+            </div>
+        </div>
+    </div>
+    
+    <!-- Checkout Modal -->
+    <div id="checkout-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center modal-bg">
+        <div class="bg-white p-8 rounded-xl shadow-2xl w-full max-w-xl transform transition-all duration-300">
+            <h3 class="text-2xl font-bold mb-6 text-gray-800 border-b pb-3">Finalize Order</h3>
+            
+            <div id="checkout-error" class="hidden bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded relative mb-4" role="alert"></div>
+
+            <div class="grid grid-cols-2 gap-4 mb-6">
+                <div>
+                    <label for="agent-name-input" class="block text-sm font-medium text-gray-700 mb-1">Agent Name</label>
+                    <input type="text" id="agent-name-input" placeholder="e.g., Jane Doe" class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500">
+                </div>
+                <div>
+                    <label for="customer-phone-input" class="block text-sm font-medium text-gray-700 mb-1">Customer Phone (for WhatsApp)</label>
+                    <input type="tel" id="customer-phone-input" placeholder="e.g., +919876543210 (with country code)" class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500">
+                </div>
+            </div>
+
+            <!-- Summary Table -->
+            <div class="max-h-60 overflow-y-auto border p-3 rounded-lg bg-gray-50 mb-6">
+                 <p class="font-bold text-gray-700 mb-2">Order Items:</p>
+                 <div id="checkout-items-summary" class="text-sm">
+                     <!-- Cart items summary goes here -->
+                 </div>
+            </div>
+
+            <div class="flex justify-between items-center text-2xl font-extrabold mb-6 pt-4 border-t-2">
+                <span>TOTAL DUE:</span>
+                <span id="checkout-final-total" class="text-green-600">₹ 0.00</span>
+            </div>
+            
+            <div class="flex justify-end space-x-3">
+                <button onclick="window.closeCheckoutModal()" class="px-4 py-2 bg-gray-300 text-gray-800 rounded-lg hover:bg-gray-400 transition">
+                    Back to Edit
+                </button>
+                <button onclick="window.processOrder()" class="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 transition font-semibold">
+                    Confirm Order & Generate Bill
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Custom Alert Modal (for non-fatal messages) -->
+    <div id="custom-alert-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center modal-bg">
+        <div class="bg-white p-6 rounded-xl shadow-2xl w-full max-w-sm transform transition-all duration-300">
+            <h3 id="alert-title" class="text-xl font-bold mb-3 text-gray-800"></h3>
+            <p id="alert-message" class="mb-5 text-gray-600"></p>
+            <div id="alert-buttons" class="flex justify-end">
+                <!-- Buttons injected here -->
+            </div>
+        </div>
+    </div>
+
+</body>
+</html>
